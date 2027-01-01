@@ -48,8 +48,38 @@ export type DayVisit = { pvm: string; siteName: string }
 /** Kenen tililappu: nimi, henkilönumero ja tuntipalkka lapun yläosaan ja tuntiriveille. */
 export type LapunHenkilo = { nimi: string; henkilonumero?: string | null; tuntipalkka?: number | null }
 
+/** Lappu ja lista siitä, mitä lapulle EI saatu. Tyhjä lista = kaikki kirjaukset ovat lapulla. */
+export type Tililappu = ValmisLappu & { varoitukset: string[] }
+
 export type { ValmisLappu } from './toimita'
 export { toimitaLaput } from './toimita'
+
+const TYOMAITA_ENINTAAN = 10
+const VASEN = { alku: 10, loppu: 35 }
+const OIKEA = { alku: 10, loppu: 21 }
+const TUNTILAPPU = { alku: 7, loppu: 45 }
+
+const euro = (n: number) => `${n.toLocaleString('fi-FI', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} €`
+const kirjausEurot = (e: TEntry) => Math.round(Number(e.amount ?? 0) * Number(e.unit_price ?? 0) * 100) / 100
+
+/** Vapaan urakan yksikkö on kuvauksen lopussa suluissa, esim. "Listojen irrotus (jm)". */
+function vapaanYksikko(kuvaus: string): { nimi: string; yksikko: string } {
+  const m = kuvaus.match(/^(.*\S)\s*\((kpl|m²|jm|h|pv)\)\s*$/)
+  return m ? { nimi: m[1], yksikko: m[2] } : { nimi: kuvaus, yksikko: 'm²' }
+}
+
+/**
+ * Oikean puolen rivit siinä järjestyksessä, jossa vapaat urakat niille kirjoitetaan.
+ * Pohjan ylimmillä riveillä (10–15) hinta haetaan hinnastosta nimen perusteella, eikä vapaata
+ * urakkaa löydy sieltä: hinnaksi tulisi #N/A ja rivi jäisi summasta. Siksi ensin täytetään
+ * rivit, joilla ei ole hintakaavaa, ja vasta niiden loputtua kaavarivit (kaava korvataan hinnalla).
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function oikeanPuolenRivit(ws: any): number[] {
+  const rivit = Array.from({ length: OIKEA.loppu - OIKEA.alku + 1 }, (_, i) => OIKEA.alku + i)
+  const kaava = (r: number) => isFormulaCell(ws.getCell(`M${r}`))
+  return [...rivit.filter((r) => !kaava(r)), ...rivit.filter(kaava)]
+}
 
 export async function exportTililappuHeikkinen(
   entries: TEntry[],
@@ -57,7 +87,8 @@ export async function exportTililappuHeikkinen(
   rangeStart: string | null,
   rangeEnd: string | null,
   visits: DayVisit[] = [],
-): Promise<ValmisLappu> {
+): Promise<Tililappu> {
+  const varoitukset: string[] = []
   const workerName = henkilo.nimi
   const ExcelJS = await import('exceljs')
   const res = await fetch('/tililappu-pohja.xlsx')
@@ -74,7 +105,12 @@ export async function exportTililappuHeikkinen(
     g.list.push(e)
     bySite.set(key, g)
   })
-  const sites = [...bySite.values()].slice(0, 10)
+  const sites = [...bySite.values()].slice(0, TYOMAITA_ENINTAAN)
+  for (const s of [...bySite.values()].slice(TYOMAITA_ENINTAAN)) {
+    const eurot = s.list.reduce((sum, e) => sum + (e.entry_type === 'tunti' ? 0 : kirjausEurot(e)), 0)
+    const tunnit = s.list.reduce((sum, e) => sum + (e.entry_type === 'tunti' ? Number(e.hours ?? 0) : 0), 0)
+    varoitukset.push(`Työmaa ${s.name} ei mahtunut lapulle (urakat ${euro(eurot)}, tunnit ${String(tunnit).replace('.', ',')} h).`)
+  }
 
   // Tyhjennä KAIKKI Taul-välilehdet esimerkkidatasta
   for (let n = 1; n <= 10; n++) {
@@ -114,15 +150,16 @@ export async function exportTililappuHeikkinen(
         g.sum += Number(e.amount ?? 0)
         byCode.set(e.tes_codes.code, g)
       } else {
-        vapaat.push({ name: e.description ?? 'Työ', sum: Number(e.amount ?? 0), unit: 'm²', price: e.unit_price })
+        const { nimi, yksikko } = vapaanYksikko(e.description ?? 'Työ')
+        vapaat.push({ name: nimi, sum: Number(e.amount ?? 0), unit: yksikko, price: e.unit_price })
       }
     })
 
-    let leftRow = 10
+    let leftRow = VASEN.alku
     const rightRows: { name: string; sum: number; unit: string; price: number | null }[] = [...vapaat]
     byCode.forEach((g) => {
       const nimike = TILILAPPU_NIMIKKEET[g.code]
-      if (nimike && leftRow <= 35) {
+      if (nimike && leftRow <= VASEN.loppu) {
         ws.getCell(`A${leftRow}`).value = Math.round(g.sum * 100) / 100
         ws.getCell(`C${leftRow}`).value = nimike
         leftRow++
@@ -131,16 +168,21 @@ export async function exportTililappuHeikkinen(
       }
     })
 
-    let rightRow = 10
-    rightRows.forEach((r) => {
-      if (rightRow > 21) return
-      setPlain(ws, `H${rightRow}`, Math.round(r.sum * 100) / 100)
-      const iCell = ws.getCell(`I${rightRow}`)
-      if (!isFormulaCell(iCell)) iCell.value = r.unit
-      setPlain(ws, `J${rightRow}`, r.name.substring(0, 50))
-      const mCell = ws.getCell(`M${rightRow}`)
-      if (!isFormulaCell(mCell) && r.price !== null) mCell.value = r.price
-      rightRow++
+    const vapaatRivit = oikeanPuolenRivit(ws)
+    rightRows.forEach((r, i) => {
+      const nimi = r.name.substring(0, 50)
+      const maara = Math.round(r.sum * 100) / 100
+      const rivi = vapaatRivit[i]
+      if (rivi === undefined) {
+        varoitukset.push(`${site.name}: ${nimi} (${euro(maara * (r.price ?? 0))}) ei mahtunut lapulle.`)
+        return
+      }
+      if (r.price === null) varoitukset.push(`${site.name}: ${nimi} on lapulla ilman hintaa.`)
+      setPlain(ws, `H${rivi}`, maara)
+      setPlain(ws, `J${rivi}`, nimi)
+      // Yksikkö ja hinta kirjoitetaan aina, myös kaavan päälle: hinnasto ei tunne näitä töitä
+      ws.getCell(`I${rivi}`).value = r.unit
+      ws.getCell(`M${rivi}`).value = r.price
     })
 
     // Tunnit
@@ -182,12 +224,13 @@ export async function exportTililappuHeikkinen(
       touch(v.pvm, v.siteName)
     })
 
-    let r = 7
+    let r = TUNTILAPPU.alku
+    let yliPaivia = 0
     const days = [...dayMap.keys()].sort()
     for (const pvm of days) {
       const sitesOfDay = dayMap.get(pvm)!
       for (const [siteName, g] of sitesOfDay) {
-        if (r > 45) break
+        if (r > TUNTILAPPU.loppu) { yliPaivia++; continue }
         setPlain(tws, `A${r}`, formatDate(pvm))
         setPlain(tws, `D${r}`, siteName)
         const yht = g.kuitattavat + g.omat
@@ -198,6 +241,7 @@ export async function exportTililappuHeikkinen(
         r++
       }
     }
+    if (yliPaivia > 0) varoitukset.push(`Tuntilapulle ei mahtunut ${yliPaivia} päiväriviä. Valitse lyhyempi jakso.`)
   }
 
   // Pohjaan on tallentunut esimerkkidatan LASKETUT tulokset. LibreOffice ei oletuksena
@@ -222,5 +266,5 @@ export async function exportTililappuHeikkinen(
   const out = await wb.xlsx.writeBuffer()
   const blob = new Blob([out], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
   const etunimi = workerName.trim().split(' ')[0] || 'tililappu'
-  return { blob, tiedosto: `Tililappu_${etunimi}_${rangeStart ?? ''}_${rangeEnd ?? ''}.xlsx` }
+  return { blob, tiedosto: `Tililappu_${etunimi}_${rangeStart ?? ''}_${rangeEnd ?? ''}.xlsx`, varoitukset }
 }

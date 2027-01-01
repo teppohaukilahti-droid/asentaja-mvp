@@ -218,8 +218,10 @@ export default function RaporttiPage() {
   const tunteja = suodatetut.some((e) => e.entry_type === 'tunti')
 
   const [excelBusy, setExcelBusy] = useState(false)
+  const [lappuVaroitukset, setLappuVaroitukset] = useState<string[]>([])
   async function downloadHeikkinen(kenelle: Henkilo[] = [nakyma]) {
     setExcelBusy(true)
+    setLappuVaroitukset([])
     try {
       // GPS-käyntiloki mukaan: tuntilappu näyttää joka päivälle kaikki työmaat joilla oltiin
       let visits: { pvm: string; siteName: string }[] = []
@@ -236,6 +238,8 @@ export default function RaporttiPage() {
         const omat = pariNimi ? kirjauksetHenkilolle(suodatetut, h, pariPct) : suodatetut
         laput.push(await exportTililappuHeikkinen(omat as never, lapunHenkilo(h), range.start, range.end, visits))
       }
+      // Näytetään ennen jakovalikkoa: puuttuva raha ei saa jäädä huomaamatta
+      setLappuVaroitukset(laput.flatMap((l, i) => l.varoitukset.map((v) => (laput.length > 1 ? `${lapunHenkilo(kenelle[i]).nimi.split(' ')[0]}: ${v}` : v))))
       await toimitaLaput(laput)
     } catch (e) {
       console.error('Heikkisen pohjan täyttö epäonnistui, käytetään perusmuotoa:', e)
@@ -431,6 +435,12 @@ export default function RaporttiPage() {
                   <FileText className="w-4 h-4" /> Yhteenveto PDF
                 </button>
               </div>
+              {lappuVaroitukset.length > 0 && (
+                <div role="alert" className="bg-red-950/60 border border-red-900 rounded-xl p-4 space-y-2 text-sm text-red-300">
+                  <p className="font-semibold">Tililappu ei ole täydellinen. Korjaa ennen lähettämistä:</p>
+                  <ul className="space-y-1">{lappuVaroitukset.map((v, i) => <li key={i}>{v}</li>)}</ul>
+                </div>
+              )}
             </section>
 
             <section className="space-y-2">
